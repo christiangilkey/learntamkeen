@@ -1,0 +1,473 @@
+// "Review while you play" (prototype "review_play"). The owner, 2026-11-27: "The split view doesn't need to be the exact
+// same as the current vocab review but it absolutely must have all the same functionality and allow the user to get
+// just as much from playing a game as they would from using the normal vocab reviewer", and "Side by side on computer
+// stacked on phone and four meanings only for spot checks".
+//
+// On the fishing pond and the farm page the vocab reviewer itself (pages/review.js openReview, docked) sits over the
+// game on a phone and beside it on a computer: the same cards and scheduling, answers, Undo, editing, audio, notes and
+// mnemonics, the Important mark, rolls, XP, glow, the day's goal and the reviewer's settings, because it is the same code.
+// The game only reacts: a card turned gets it ready (a cast, a walk to the next plot), and each card answered plays one
+// game moment (a catch, a watering, a harvest, a planting), the same for "Remembered" and "Not remembered", so an
+// honest "Not remembered" never costs anything in the game. About one "Remembered" card in six gets a spot check a
+// couple of cards later (game/spotcheck.js): the word and four meanings, 8 seconds. Right is "Sharp!" and a
+// luckier next catch or harvest; wrong, that card becomes "Not remembered" (nothing else). The memory calls meter, how
+// often "Remembered" holds up, raises the odds of rare fish and golden crops. No speech checks (the owner's "4 no").
+// The reviewer is always there: there is no mode without the cards (the owner, 2026-11-28: "There shouldn't be a Quick play
+// button to bring it back to how it was", and "That entire option shouldn't be available"). With nothing due
+// it says so ("All caught up", with "Learn more" when new words are waiting), and its Done closes the game page.
+
+import { api, h, toast } from "../app.js";
+import { t } from "../i18n.js";
+import { askName } from "../components/modal.js";
+import { detectLanguage, setLang } from "../languages.js";
+import { snippetPlayer } from "../snippetplayer.js";
+import { cardSayer, stopDevice } from "../voiceplay.js";
+import { loadLog, newPerDay, openReview, reviewAutoplay } from "../pages/review.js";
+import { plan, states } from "../review/deck.js";
+import { dayNumber } from "../review/fsrs.js";
+import { sortFolders } from "../review/vocabedit.js";
+import { getGame, saveGame, sfx } from "./game.js";
+import { CALLS_LUCK_MAX, CALLS_MIN, CHECK_AFTER, CHECK_SECONDS, SHARP_LUCK, callShare, callsLuck, callsOf, checkFor, clockWhile, dueCheck, nextPractice, noteCall,
+  wantsCheck } from "./spotcheck.js";
+import { feature } from "../prototype.js";
+import { icon } from "./render.js";
+
+/** A box the keyboard types in (as review.js TYPED): one on a docked card takes the cards full screen on a phone. */
+const TYPING = "input:not([type=checkbox]):not([type=radio]):not([type=button]):not([type=range]), textarea, select, [contenteditable]:not([contenteditable=false])";
+
+/** The longest the next question waits for an answer's word to be said (a long recording is cut short by it). */
+const AUDIO_WAIT_MS = 4000;
+
+/** The spot check's time as 8 gold blocks that go out one by one (the owner's pick of the arcade look, 2026-11-28). */
+const TIME_BLOCKS = "<i></i>".repeat(8);
+
+/** What covers the play: a box opened from the game (the seed stand, the barn, the pond's fish, luck and pearl boxes, a
+ * choice box), the tour, or the app hidden. The cards' own countdown waits for the same boxes (pages/review.js holdFacts). */
+const COVERS = ".tour, .game-sheet-wrap, .modal-back, [role=\"alertdialog\"], .cue-box";
+const covered = () => document.hidden || !!document.querySelector(COVERS);
+/** A spot check's or a Keep playing question's clock (spotcheck.js playClock): it waits while something covers the play
+ * (the owner, 2026-11-30: "Opening the seed stand should pause the countdown of the game"). */
+const playClock = () => clockWhile(() => performance.now(), covered);
+
+/** How many cards the reviewer would ask now (due ones and the day's new ones), as it plans them. */
+export async function cardsWaiting() {
+  try {
+    const [vocab, log] = await Promise.all([api("/vocab"), loadLog()]);
+    const p = plan(vocab, states(log), dayNumber(), newPerDay());
+    return p.due.length + p.fresh.length;
+  } catch { return 0; }
+}
+
+/**
+ * Dock the reviewer on a game page.
+ *   wrap   the page (its .live-wrap): the reviewer goes in at its start, over the game on a phone, beside it on a computer
+ *   foot   the part under the game's scene: the game's line (the meter, what it is doing) goes there
+ *   kind   "fish" or "farm": what a passed check makes luckier, in its words
+ *   turn(word)          a card is turned; returns a few words for what the game does ("The line flies out…"), or ""
+ *   act(answer, luck)   an answer (onAnswer's, below): one game moment at `luck` (the meter's, and a passed check's);
+ *                       resolves to {text: what it did, lucky: whether `luck` was used}
+ *   ended()             the reviewer has gone (Done at the end of the cards, or "All caught up"): the page closes
+ *   practiceAct({right, late})  optional: hears every "Keep playing" answer, right or wrong (`late`: none in time), and
+ *                       plays the game's step for it, resolving like act; without it a right answer is act(answer, 1)
+ *                       and a wrong one is nothing (the farm). The pond takes turns with it: cast, then reel in.
+ *   relaid()            optional: the game's part of the page has a new size (Keep playing's compact box on a phone
+ *                       has come or gone), for a game that sizes its picture itself (the farm's field)
+ * Resolves to {close, reviewing}, or to null when the words couldn't be loaded.
+ */
+export async function dockReview({ wrap, foot, kind, turn, act, ended, practiceAct = null, relaid = null }) {
+  let vocab, log, fl;
+  try { [vocab, log, fl] = await Promise.all([api("/vocab"), loadLog(), api("/vocab/folders").catch(() => [])]); } catch { return null; }
+  const p = plan(vocab, states(log), dayNumber(), newPerDay());
+  if (!wrap.isConnected || document.querySelector(".rv")) return null;
+  const waiting = p.due.length + p.fresh.length; // (none: the reviewer says "All caught up")
+  const folders = sortFolders(Array.isArray(fl) ? fl : []);
+  const player = snippetPlayer();
+  const say = cardSayer(player.playSnippet);
+  /** Once a spot check (or a practice question) is answered, right, wrong or out of time, the word is said as its card
+   * says it: its own recording, or the voice for cards without one (the owner, 2026-11-28: "the audio should still play
+   * the correct answer's audio in this screen after an answer is selected"). Never while the time is running, and not
+   * when the reviewer's "Play audio automatically" is off. Resolves when it has been said (at most AUDIO_WAIT_MS on). */
+  const sayAnswer = (v) => {
+    if (!v || closed || !reviewAutoplay()) return Promise.resolve();
+    const said = Promise.resolve().then(() => say(v, "word")).then((playing) => (playing && playing.ended) || null).catch(() => null);
+    return Promise.race([said, new Promise((r) => setTimeout(r, AUDIO_WAIT_MS))]);
+  };
+  /** The next question, or the cards, after an answer: once `ms` have passed and the word has been said. */
+  const afterAnswer = (heard, ms, then) => Promise.all([heard, new Promise((r) => setTimeout(r, ms))]).then(then);
+
+  const dock = h(`<div class="rp-dock"></div>`);
+  const bar = h(`<div class="rp-bar">
+    <button type="button" class="rp-calls"></button>
+    <span class="rp-doing" role="status"></span>
+  </div>`);
+  // a spot check covers the cards, all of them, while it is open; the game beside them stays as it is (the owner,
+  // 2026-11-28: "The spot checks should cover the card section, not the game section ... a clean cover")
+  const box = h(`<div class="rp-check" role="group" aria-label="Spot check" hidden></div>`);
+  wrap.classList.add("rp-on");
+  wrap.prepend(dock);
+  foot.append(bar);
+  dock.append(box);
+
+  let closed = false;
+  let sharp = false;      // a check was passed: the next catch or harvest is luckier
+  let answers = 0;        // cards answered since it docked
+  const checks = [];      // spot checks to come: {word, at (the answer after which it is asked)}
+  let checking = null;    // the check on screen: {q, word, buttons, done, timer, shownAt}
+  let moments = Promise.resolve(); // the game's moments, one after another
+
+  function doing(text) { if (text && !closed) bar.querySelector(".rp-doing").textContent = text; }
+  // The spot checks' meter (the owner, 2026-11-28, who didn't see what "Memory calls 80%" did): what it is and what it
+  // gives, "Spot checks 80% · Luck ×1.25"; before its first CALLS_MIN checks "Spot checks · Luck after 5"; at or under
+  // the floor "Spot checks 55% · No luck bonus".
+  const HOW = () => t("Spot checks test the words you mark Remembered. The more you get right, the more luck you have on every catch and harvest (up to ×{0}).", CALLS_LUCK_MAX);
+  function paintCalls() {
+    const g = getGame();
+    const share = callShare(g), luck = callsLuck(g);
+    const b = bar.querySelector(".rp-calls");
+    b.textContent = share === null || callsOf(g).length < CALLS_MIN ? t("Spot checks · Luck after {0}", CALLS_MIN)
+      : luck > 1 ? t("Spot checks {0}% · Luck ×{1}", Math.round(share * 100), luck) : t("Spot checks {0}% · No luck bonus", Math.round(share * 100));
+    b.title = HOW();
+  }
+  bar.querySelector(".rp-calls").onclick = () => {
+    toast(HOW());
+  };
+
+  // ----- each answer: one game moment, the same whichever answer; now and then a spot check -----
+  function answered(a) {
+    answers++;
+    dock.classList.remove("rp-full"); // (a card answered: back under the game, if typing had taken it full screen)
+    if (!a.redo) {
+      const luck = callsLuck(getGame()) * (sharp ? SHARP_LUCK : 1);
+      moments = moments.then(() => (closed ? null : act(a, luck))).then((r) => {
+        if (r && r.lucky) sharp = false;
+        if (r && r.text) doing(r.text);
+      }).catch(() => { /* a moment that went wrong never stops the cards */ });
+      if (a.remembered && wantsCheck()) checks.push({ word: a.word, at: answers + CHECK_AFTER });
+    }
+    if (!checking) { const c = dueCheck(checks, answers); if (c) setTimeout(() => ask(c.word), 450); }
+  }
+
+  /** The time left on the box: the head's seconds, and its blocks going out one by one (the arcade look's timer). */
+  function paintTime(left) {
+    const blocks = box.querySelectorAll(".rp-check-bar i");
+    const on = Math.ceil((Math.max(0, left) / CHECK_SECONDS) * blocks.length);
+    blocks.forEach((b, k) => b.classList.toggle("off", k >= on));
+    const s = box.querySelector(".rp-check-left");
+    if (s) s.textContent = `${Math.max(0, Math.ceil(left))} s`;
+  }
+
+  /** The box shown: too tall for the cards' half on a short phone, it grows upward over the game just as far as it needs,
+   * never past the top of the screen, so the word and all four meanings show at once with no scrolling against the clock. */
+  function placeBox(fresh = true) {
+    if (fresh) box.style.top = "";
+    const fitBox = () => { // (again once it has laid out and its fonts are in: it measures its words)
+      if (box.hidden) return;
+      // (Keep playing on a phone: the box sits in the page under the game, as tall as it needs and never over half
+      // the screen; it never rises over the game)
+      if (getComputedStyle(box).position !== "absolute") { box.style.top = ""; return; }
+      const over = box.scrollHeight - box.clientHeight;
+      if (over <= 0) return;
+      const lifted = parseFloat(box.style.top) || 0;
+      const home = box.getBoundingClientRect().top - lifted; // (where its top is when not lifted)
+      // Stacked on a phone, it never rises over the game's line above it (the owner, 2026-11-28: half hidden behind
+      // it); beside the game on a computer, up to the top of the screen. What still doesn't fit scrolls.
+      const line = bar.getBoundingClientRect();
+      const room = line.height && line.bottom <= home + 1 ? home - line.bottom - 4 : home;
+      box.style.top = `${-Math.round(Math.min(over + 8 - lifted, Math.max(0, room)))}px`;
+    };
+    fitBox();
+    requestAnimationFrame(fitBox);
+    setTimeout(fitBox, 250);
+    if (document.fonts && document.fonts.ready) document.fonts.ready.then(fitBox).catch(() => {});
+  }
+
+  /**
+   * Keep playing on a phone: the box is the same height for every question (the owner, 2026-11-29: "It also seems to
+   * change height with some of the different words"), so a long word or a long meaning steps its text down a size
+   * until it fits its place (`data-fit` 1, 2, 3: review.css), never growing the box over the game. The last step
+   * cuts what still doesn't fit with "…" (the whole text is its title). Beside the game on a computer: nothing.
+   */
+  function fitText() {
+    if (box.hidden) return;
+    const compact = getComputedStyle(box).position !== "absolute";
+    const word = box.querySelector(".rp-check-word");
+    const fit = (el, over) => {
+      el.dataset.fit = "";
+      if (!compact) return;
+      for (const step of ["1", "2", "3"]) { if (!over()) return; el.dataset.fit = step; }
+    };
+    if (word) fit(word, () => word.scrollHeight > word.clientHeight + 1 || word.scrollWidth > word.clientWidth + 1);
+    for (const b of box.querySelectorAll(".rp-opt")) {
+      const text = b.querySelector(".rp-opt-text");
+      const cs = getComputedStyle(b);
+      const room = b.clientHeight - parseFloat(cs.paddingTop) - parseFloat(cs.paddingBottom);
+      text.title = text.textContent;
+      fit(text, () => text.scrollHeight > room + 1);
+    }
+  }
+
+  /** A spot check on `word`: its four meanings over the cards; the cards wait for it under it (openReview's `hold`). */
+  function ask(word) {
+    const q = closed || checking ? null : checkFor(word, vocab);
+    if (!q) return;
+    box.innerHTML = `<div class="rp-check-head"><b>${icon("type_spark", 16)}<span>Spot check</span></b><span class="rp-check-left" translate="no"></span></div>
+      <div class="rp-check-bar">${TIME_BLOCKS}</div>
+      <div class="rp-check-word" translate="no"></div>
+      <p class="rp-check-ask">You said you remembered this. Which meaning is it?</p>
+      <div class="rp-check-options"></div>
+      <p class="rp-check-verdict" role="status" hidden></p>`;
+    const shown = box.querySelector(".rp-check-word");
+    shown.textContent = q.word;
+    setLang(shown, detectLanguage(q.word));
+    const buttons = q.options.map((text, i) => {
+      const b = h(`<button type="button" class="rp-opt"><span class="rp-key" translate="no">${i + 1}</span><span class="rp-opt-text" dir="auto" translate="no"></span></button>`);
+      b.lastElementChild.textContent = text;
+      b.onclick = () => choose(i);
+      box.querySelector(".rp-check-options").append(b);
+      return b;
+    });
+    checking = { q, word, buttons, done: false, shownAt: performance.now(), timer: 0 };
+    box.classList.remove("rp-ok", "rp-no");
+    box.hidden = false;
+    placeBox();
+    dock.classList.add("rp-held"); // (the cards wait, out of sight under it, while it is open)
+    sfx("tick");
+    const c = checking;
+    const ran = playClock(); // (it waits while a box covers the play)
+    c.timer = setInterval(() => {
+      const left = CHECK_SECONDS - ran() / 1000;
+      paintTime(left);
+      if (left <= 0) choose(null);
+    }, 100);
+  }
+  /** The check answered (`i`), or not in time (null). */
+  function choose(i) {
+    const c = checking;
+    if (!c || c.done) return;
+    c.done = true;
+    clearInterval(c.timer);
+    const ok = i === c.q.answer;
+    noteCall(getGame(), ok);
+    saveGame();
+    for (const b of c.buttons) b.disabled = true;
+    c.buttons[c.q.answer].classList.add("right");
+    if (i !== null && !ok) c.buttons[i].classList.add("wrong");
+    if (ok) sharp = true;
+    else if (handle) handle.regrade(c.word);
+    box.classList.add(ok ? "rp-ok" : "rp-no");
+    placeBox(false); // (the verdict under the meanings: still on screen)
+    const verdict = box.querySelector(".rp-check-verdict");
+    verdict.hidden = false;
+    verdict.className = `rp-check-verdict ${ok ? "ok" : "no"}`;
+    verdict.textContent = ok ? (kind === "farm" ? t("Sharp! Your next harvest is luckier.") : t("Sharp! Your next catch is luckier."))
+      : i === null ? t("Out of time: that card comes back for another look.") : t("Not quite: that card comes back for another look.");
+    sfx(ok ? "common" : "surprise");
+    paintCalls();
+    afterAnswer(sayAnswer(c.word), ok ? 900 : 1700, () => {
+      if (checking !== c) return;
+      checking = null;
+      dock.classList.remove("rp-held");
+      if (closed) return;
+      box.hidden = true;
+      const next = dueCheck(checks, answers);
+      if (next) setTimeout(() => ask(next.word), 300);
+    });
+  }
+  const onKey = (e) => {
+    if (!checking || checking.done || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (/^[1-4]$/.test(e.key)) { e.preventDefault(); e.stopPropagation(); choose(Number(e.key) - 1); }
+  };
+  document.addEventListener("keydown", onKey, true);
+
+  // ----- practice ("Keep playing", prototype "practice_round") -----
+  // The owner, 2026-11-28: with the cards done, the summary under a game offers "Keep playing": words already learned,
+  // spot-check style, the weakest and the ones just missed first (spotcheck.js nextPractice), never the same twice in a
+  // row, until Done. Marked as practice at the top of each question, in teal (plum means a new word). It records
+  // nothing: no review, no memory call, nothing toward the day's goal or the streak. A right answer is one game moment,
+  // a smaller one (Common or Uncommon at most: the games' PRACTICE_TOP_TIER); a wrong one, nothing. At the pond the
+  // answers take turns (practiceAct): one casts, the next reels in (the owner, 2026-11-28).
+  let practice = null; // {asked: uid -> times, last: uid, q, buttons, done, timer}
+  function startPractice() {
+    if (closed || practice || checking) return;
+    practice = { asked: new Map(), last: "", q: null, buttons: [], done: true, timer: 0 };
+    wrap.classList.add("rp-practising"); // (on a phone the box is only as tall as it needs: the game gets the rest)
+    sfx("tick");
+    practiceAsk();
+    if (relaid) requestAnimationFrame(() => { if (!closed) relaid(); });
+  }
+  function practiceAsk() {
+    if (closed || !practice) return;
+    const v = nextPractice(vocab, states(log), practice.asked, practice.last);
+    const q = v ? checkFor(v, vocab) : null;
+    if (!q) { endPractice(); toast(t("Nothing to practise yet: learn a few words first.")); return; }
+    practice.v = v;
+    practice.last = q.uid;
+    practice.asked.set(q.uid, (practice.asked.get(q.uid) || 0) + 1);
+    // One slim top row: the badge, the time left and Done; the practice note last, under the meanings (the owner,
+    // 2026-11-29: "Right now in the keep playing, it covers a lot of the minigame"). Its title is "Review", as the
+    // summary's button that opens it (the owner, 2026-11-30: "Keep playing should be called Review", and the box too).
+    box.innerHTML = `<div class="rp-check-head"><b>${icon("type_spark", 16)}<span>Review</span></b><span class="rp-check-left" translate="no"></span><button type="button" class="rp-practice-done">Done</button></div>
+      <div class="rp-check-bar">${TIME_BLOCKS}</div>
+      <div class="rp-check-word" translate="no"></div>
+      <p class="rp-check-ask">Which meaning is it?</p>
+      <div class="rp-check-options"></div>
+      <p class="rp-check-verdict" role="status" hidden></p>
+      <div class="rp-practice-tag"></div>`;
+    box.querySelector(".rp-practice-tag").textContent = t("Practice · doesn't change your schedule");
+    const shown = box.querySelector(".rp-check-word");
+    shown.textContent = q.word;
+    setLang(shown, detectLanguage(q.word));
+    const p = practice;
+    p.q = q;
+    p.done = false;
+    p.buttons = q.options.map((text, i) => {
+      const b = h(`<button type="button" class="rp-opt"><span class="rp-key" translate="no">${i + 1}</span><span class="rp-opt-text" dir="auto" translate="no"></span></button>`);
+      b.lastElementChild.textContent = text;
+      b.onclick = () => practiceChoose(i);
+      box.querySelector(".rp-check-options").append(b);
+      return b;
+    });
+    box.querySelector(".rp-practice-done").onclick = () => { sfx("tick"); endPractice(); };
+    box.classList.remove("rp-ok", "rp-no");
+    box.hidden = false;
+    placeBox();
+    fitText();
+    if (document.fonts && document.fonts.ready) document.fonts.ready.then(() => { if (practice === p && !p.done) fitText(); }).catch(() => {});
+    dock.classList.add("rp-held");
+    const ran = playClock(); // (it waits while a box covers the play)
+    clearInterval(p.timer);
+    p.timer = setInterval(() => {
+      if (practice !== p) { clearInterval(p.timer); return; }
+      const left = CHECK_SECONDS - ran() / 1000;
+      paintTime(left);
+      if (left <= 0) practiceChoose(null);
+    }, 100);
+  }
+  /** A practice question answered (`i`), or not in time (null): nothing is recorded; right, one game moment. */
+  function practiceChoose(i) {
+    const p = practice;
+    if (!p || p.done) return;
+    p.done = true;
+    clearInterval(p.timer);
+    const ok = i === p.q.answer;
+    for (const b of p.buttons) b.disabled = true;
+    p.buttons[p.q.answer].classList.add("right");
+    if (i !== null && !ok) p.buttons[i].classList.add("wrong");
+    const verdict = box.querySelector(".rp-check-verdict");
+    verdict.hidden = false;
+    verdict.className = `rp-check-verdict ${ok ? "ok" : "no"}`;
+    verdict.textContent = ok ? t("Right!") : t("Not quite");
+    box.classList.add(ok ? "rp-ok" : "rp-no");
+    placeBox(false); // (the verdict under the meanings: still on screen)
+    sfx(ok ? "common" : "surprise");
+    // (the pond hears every answer, to take turns casting and reeling in; otherwise only a right one is a moment)
+    const a = { practice: true, remembered: true, word: p.q.word, uid: p.q.uid };
+    const step = practiceAct ? () => practiceAct({ right: ok, late: i === null }) : ok ? () => act(a, 1) : null;
+    if (step) {
+      moments = moments.then(() => (closed ? null : step())).then((r) => { if (r && r.text) doing(r.text); })
+        .catch(() => { /* a moment that went wrong never stops practice */ });
+    }
+    afterAnswer(sayAnswer(p.v), ok ? 900 : 1700, () => { if (practice === p && p.done) practiceAsk(); });
+  }
+  function endPractice() {
+    const p = practice;
+    if (!p) return;
+    clearInterval(p.timer);
+    practice = null;
+    wrap.classList.remove("rp-practising");
+    box.hidden = true;
+    box.style.top = "";
+    dock.classList.remove("rp-held");
+    if (relaid) requestAnimationFrame(() => { if (!closed) relaid(); });
+  }
+  const onPracticeKey = (e) => {
+    if (!practice || practice.done || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (/^[1-4]$/.test(e.key)) { e.preventDefault(); e.stopPropagation(); practiceChoose(Number(e.key) - 1); }
+  };
+  document.addEventListener("keydown", onPracticeKey, true);
+
+  // Typing on a card, on a phone, the cards take the whole screen (the owner, 2026-11-28: "When editing sections in the
+  // small card viewer, it cuts it off a lot. So when editing sections, it should expand to the full-screen view so the
+  // user can see more"): sized to what the keyboard leaves (visualViewport), the box being typed in brought into view.
+  // They go back under the game when typing stops (the box left, the card answered). The game carries on under them.
+  const vv = window.visualViewport;
+  const sizeFull = () => {
+    if (!vv) return;
+    dock.style.setProperty("--rp-vv-top", `${Math.round(vv.offsetTop)}px`);
+    dock.style.setProperty("--rp-vv-h", `${Math.round(vv.height)}px`);
+    const el = document.activeElement; // (the keyboard coming up: the box being typed in stays in view)
+    if (dock.classList.contains("rp-full") && el instanceof Element && dock.contains(el) && el.matches(TYPING)) requestAnimationFrame(() => el.scrollIntoView({ block: "nearest" }));
+  };
+  /** Still editing: the keyboard is in a box on the card, or a button of the card's own (Paste…) was just pressed. */
+  const editing = (el) => el instanceof Element && dock.contains(el) && (el.matches(TYPING) || (!!el.closest(".rv-card") && dock.classList.contains("rp-full")));
+  const onFocusIn = (e) => {
+    const el = e.target;
+    if (!(el instanceof Element) || !el.matches(TYPING) || !window.matchMedia("(max-width: 899px)").matches) return;
+    sizeFull();
+    dock.classList.add("rp-full");
+    setTimeout(() => { if (document.activeElement === el) el.scrollIntoView({ block: "center" }); }, 80);
+  };
+  const onFocusOut = () => setTimeout(() => { if (!closed && !editing(document.activeElement)) dock.classList.remove("rp-full"); }, 0);
+  dock.addEventListener("focusin", onFocusIn);
+  dock.addEventListener("focusout", onFocusOut);
+  if (vv) { vv.addEventListener("resize", sizeFull); vv.addEventListener("scroll", sizeFull); }
+
+  // ----- the reviewer, docked: the same one the Vocab page opens -----
+  let handle = null;
+  handle = openReview({
+    dock, words: vocab, allWords: vocab, log, playSnippet: player.playSnippet, say,
+    onDelete: (v) => { const i = vocab.indexOf(v); if (i >= 0) vocab.splice(i, 1); },
+    folders: () => folders,
+    setFolder: async (w, uid, on) => { // (as the Vocab page's Folders tool: vocab.js applyFolder)
+      try {
+        await api("/vocab/bulk-folders", { method: "POST", body: { ids: [w.id], add: on ? [uid] : [], remove: on ? [] : [uid] } });
+        const set = new Set(w.folders || []);
+        if (on) set.add(uid); else set.delete(uid);
+        w.folders = [...set].sort();
+        w.updated_at = Date.now() / 1000;
+        return true;
+      } catch (e) { toast(e.message, { error: true }); return false; }
+    },
+    newFolder: async () => { // (as the Vocab page's New folder)
+      const name = await askName(t("New folder"), t("Name for the new folder"));
+      if (!name) return null;
+      try {
+        const f = await api("/vocab/folders", { method: "POST", body: { name } });
+        folders.push(f);
+        folders.splice(0, folders.length, ...sortFolders(folders));
+        return f;
+      } catch (e) { toast(e.message, { error: true }); return null; }
+    },
+    onClose: () => end(),
+    onTurn: (v) => { try { doing(turn(v)); } catch { /* the cards go on */ } },
+    onAnswer: answered,
+    hold: () => !!checking || !!practice,
+    onPractice: feature("practice_round") ? () => startPractice() : null, // ("Keep playing" on the summary)
+    // ("Get more words" on "All caught up", prototype "more_words": the games' word choice opens over the game, which
+    // stays; battle-ui.js loaded when asked for, so this file doesn't pull in the battle screens)
+    chooseFolder: () => { import("./battle-ui.js").then((m) => { if (!closed) m.openWordChoice(); }).catch(() => {}); },
+  });
+  if (!handle) { end(true); return null; }
+  paintCalls();
+  if (waiting) doing(kind === "farm" ? t("Turn a card: each answer tends a plot.") : t("Turn a card: each answer lands a fish."));
+
+  function end(quiet = false) {
+    if (closed) return;
+    closed = true;
+    if (checking) clearInterval(checking.timer);
+    checking = null;
+    document.removeEventListener("keydown", onKey, true);
+    document.removeEventListener("keydown", onPracticeKey, true);
+    if (practice) { clearInterval(practice.timer); practice = null; }
+    wrap.classList.remove("rp-practising");
+    if (window.visualViewport) { window.visualViewport.removeEventListener("resize", sizeFull); window.visualViewport.removeEventListener("scroll", sizeFull); }
+    try { player.stop(); } catch { /* nothing playing */ }
+    stopDevice();
+    dock.remove();
+    bar.remove();
+    box.remove();
+    wrap.classList.remove("rp-on");
+    if (!quiet) ended();
+  }
+  return { close: () => { if (!closed) handle.close(); }, reviewing: () => !closed };
+}
