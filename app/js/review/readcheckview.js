@@ -20,12 +20,27 @@ import { icon } from "../icons.js";
 import { litTextHtml, stripMarks } from "../cardtext.js";
 import { uidOf } from "./deck.js";
 import { aiWrites, findSentence } from "./sentencefind.js";
-import { PRACTICE_MS, bare, candidates, loadStore, noteAiSentence, noteAnswer, pickCheck, practiceWords,
+import { PRACTICE_MS, bare, candidates, checkDue, loadStore, noteAiSentence, noteAnswer, pickCheck, practiceWords,
   readingLevel, saveStore, sentenceFor } from "./readcheck.js";
-import { loadPace, noteReading, readingDay, readingPlan, runAfter, savePace, slotNow } from "./readsched.js";
+import { isOwed, loadOwed, noteReading, owedAfter, readingDay, readingPlan, readingShare, saveOwed } from "./readsched.js";
 
 const KEY_GUARD_MS = 250;  // (as the reviewer's: a key held while the card turns must not answer it too)
 const calm = () => typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+/** The reviewer's own card movements, with its times (pages/review.js flip and grade). While one plays the pressed button
+ * stays where it is, and that is when its press is seen: a finger's tap only shows once it has lifted. */
+const TURN = [[{ transform: "rotateY(0deg)" }, { transform: "rotateY(90deg)" }], { duration: 140, easing: "ease-in" }];
+const leaving = (dir) => [[{ transform: "none", opacity: 1 }, { transform: `translateX(${dir * 115}vw) rotate(${dir * 22}deg)`, opacity: 0.3 }],
+  { duration: 300, easing: "cubic-bezier(.5, 0, .9, .5)" }];
+/** Plays one on `el` to its end: at once with reduced motion, and by a timer in a window that isn't drawn, where an
+ * animation never ends by itself (as the reviewer's `play`). */
+async function play(el, [frames, options]) {
+  if (calm() || !el.animate) return;
+  let timer;
+  try {
+    await Promise.race([el.animate(frames, options).finished, new Promise((done) => { timer = setTimeout(done, options.duration + 120); })]);
+  } catch { /* cut short: carry on */ }
+  clearTimeout(timer);
+}
 
 // The reverse look's own layer, over the table's moving background and under everything else: a tide of new colour (i)
 // and the background's two moving lights again, in the new colours. The table's own background is never touched.
@@ -94,35 +109,47 @@ export function readingCard({ host, actions, word, check }) {
   tr.textContent = stripMarks(check.translation || "").trim();
   tr.hidden = !tr.textContent;
   const takeOff = wearReverse(host);
+  // The last card's answer still leans the reviewer to its side (pages/review.js lean, taken back only by its next card):
+  // "Knew it" would come up already swollen after a "Remembered", and wouldn't press in.
+  const room = host.closest(".rv");
+  if (room) { delete room.dataset.lean; room.style.setProperty("--tilt", "0"); }
   host.append(el);
   // (the reverse look comes in turning over, as a card's other side does)
   const from = reverse ? "perspective(1200px) rotateY(-70deg)" : "translateY(12px)";
   el.animate && !calm() && el.animate([{ opacity: 0, transform: from }, { opacity: 1, transform: "none" }], { duration: reverse ? 280 : 200, easing: "ease-out" });
 
-  let flipped = false, flippedAt = 0, over = false;
+  let flipped = false, flippedAt = Infinity, over = false;  // (flippedAt: when the answers came; no key answers before)
   let finish;
   const done = new Promise((resolve) => { finish = resolve; });
-  const end = (result) => {
+  async function end(result) {
     if (over) return;
     over = true;
     document.removeEventListener("keydown", onKey, true);
+    if (result !== null) {
+      // the card leaves to its answer's side and that answer swells, as the reviewer's do
+      if (room) room.dataset.lean = result ? "yes" : "no";
+      await play(el, leaving(result ? 1 : -1));
+      if (room) delete room.dataset.lean;
+    }
     el.remove();
     takeOff();
     actions.innerHTML = "";
     finish(result);
-  };
+  }
   const front = () => {
     actions.innerHTML = `<button type="button" class="rv-show"><span>${esc(t("Show the meaning"))} <kbd>Space</kbd></span></button>`;
     actions.querySelector(".rv-show").onclick = flip;
   };
-  function flip() {
+  async function flip() {
     if (flipped || over) return;
     flipped = true;
+    await play(el, TURN);
+    if (over) return;
     flippedAt = Date.now();
     el.querySelector(".rc-ask").hidden = true;
     el.querySelector(".rc-back").hidden = false;
     el.classList.add("rc-flipped");
-    if (el.animate && !calm()) el.animate([{ transform: "rotateY(-8deg)", opacity: 0.6 }, { transform: "none", opacity: 1 }], { duration: 180, easing: "ease-out" });
+    play(el, [[{ transform: "rotateY(-90deg)" }, { transform: "rotateY(0deg)" }], { duration: 260, easing: "cubic-bezier(.2, 1.4, .4, 1)" }]);
     actions.innerHTML = `
       <button type="button" class="rv-no"><span>${esc(t("Missed it"))}</span><small><kbd>1</kbd></small></button>
       <button type="button" class="rv-yes"><span>${esc(t("Knew it"))}</span><small><kbd>2</kbd></small></button>`;
@@ -150,31 +177,27 @@ export function readingCard({ host, actions, word, check }) {
 }
 
 /**
- * What the reviewer asks between its cards: `answered()` after each real answer; `due(left)` when a check should come
- * now (the setting's number of cards since the last one, or readsched.js slotNow's say, and a word to check; `left`:
- * the cards still to come); `turn({wrap, card, actions})` plays one in the card's place and resolves when it is
- * answered; `cancel()` when the reviewer closes. `words`: every card of the language; `cards`: their memory states
- * (deck.js states), which a check never changes.
+ * What the reviewer asks between its cards: `answered()` after each real answer; `due()` when a check should come now
+ * (the setting's number of cards since the last one, or a whole one earned at the learner's share: readsched.js; and a
+ * word to check); `turn({wrap, card, actions})` plays one in the card's place and resolves when it is answered;
+ * `cancel()` when the reviewer closes. `words`: every card of the language; `cards`: their memory states (deck.js
+ * states), which a check never changes.
  */
 export function readingChecks({ words, cards }) {
-  const gaps = feature("reading_gap"), short = feature("reading_short");
-  const pace = loadPace();
-  let since = gaps ? pace.since : 0;  // (prototype reading_gap: counted across sessions)
-  let answered = 0, shown = false, next = null, why = "", playing = null;
+  const byShare = feature("reading_share");
+  let since = 0, owed = byShare ? loadOwed() : 0, next = null, playing = null;
   const checked = new Set();  // (a word is checked once a session)
   const store = loadStore();
-  const keepPace = () => { if (gaps || short) savePace(pace); };
+  const owe = (n) => { owed = n; saveOwed(owed); };
   prefetch(words, cards, store);
   return {
     answered() {
       since++;
-      answered++;
-      if (gaps) { pace.since = since; keepPace(); }
+      if (byShare) owe(owedAfter(owed, readingShare()));
     },
-    due(left = 0) {
+    due() {
       if (!feature("reading_checks")) return false;
-      why = slotNow({ raw: readingLevel(), since, answered, left, shown, pace, today: readingDay(), gaps, short });
-      if (!why) return false;
+      if (byShare ? !isOwed(owed, readingShare()) : !checkDue(since, readingLevel())) return false;
       next = pickCheck({ words, cards, store, skip: checked, plan: planNow() });
       return Boolean(next);
     },
@@ -185,19 +208,13 @@ export function readingChecks({ words, cards }) {
       const check = sentenceFor(pick.word, store.words[uidOf(pick.word)]);
       if (!check) return;
       since = 0;
-      shown = true;
-      if (gaps) pace.since = 0;
-      if (why === "short") pace.short = readingDay();
-      keepPace();
+      if (byShare) owe(Math.max(0, owed - 1));
       checked.add(uidOf(pick.word));
       card.style.display = "none";
       try {
         playing = readingCard({ host: wrap, actions, word: pick.word, check });
         const right = await playing.done;
-        if (right !== null) {
-          keepAnswer(store, uidOf(pick.word), right);
-          if (gaps) { pace.run = runAfter(pace.run, right); keepPace(); }
-        }
+        if (right !== null) keepAnswer(store, uidOf(pick.word), right);
       } finally {
         playing = null;
         card.style.display = "";
@@ -270,10 +287,11 @@ export function openReadingPractice({ words, onClose = () => {} }) {
       card = readingCard({ host: wrap, actions, word, check });
       const got = await card.done;
       card = null;
-      if (got === null || closed) return;
+      if (got === null) return;
+      keepAnswer(store, uidOf(word), got);  // (kept even when the round is closed while its card leaves)
+      if (closed) return;
       total++;
       if (got) right++;
-      keepAnswer(store, uidOf(word), got);
       if (!got && !again.has(uidOf(word))) { again.add(uidOf(word)); todo.push(word); }
     }
     if (closed) return;
